@@ -1,0 +1,31 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rl-stock-pro"
+version = "0.1.0"
+description = "A modern reinforcement learning stock trading toolkit."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [
+  { name = "Codex" },
+]
+dependencies = [
+  "baostock>=0.8.9",
+  "gymnasium>=1.1.1",
+  "numpy>=2.2.6",
+  "pandas>=2.2.3",
+  "stable-baselines3>=2.6.0",
+  "torch>=2.7.0",
+]
+
+[project.scripts]
+rl-stock = "rl_stock_pro.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rl_stock_pro"]
+
+[tool.uv]
+package = true

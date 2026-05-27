@@ -1,0 +1,211 @@
+from __future__ import annotations
+
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Iterable
+
+import baostock as bs
+import pandas as pd
+
+
+PROJECT_ROOT = Path(__file__).resolve().parents[2]
+DATA_DIR = PROJECT_ROOT / "data"
+RAW_DIR = DATA_DIR / "raw"
+TRAIN_DIR = DATA_DIR / "splits" / "train"
+TEST_DIR = DATA_DIR / "splits" / "test"
+ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
+MODEL_DIR = ARTIFACTS_DIR / "models"
+RUNS_DIR = ARTIFACTS_DIR / "runs"
+
+BAOSTOCK_FIELDS = ",".join(
+    [
+        "date",
+        "code",
+        "open",
+        "high",
+        "low",
+        "close",
+        "volume",
+        "amount",
+        "adjustflag",
+        "turn",
+        "tradestatus",
+        "pctChg",
+        "peTTM",
+        "pbMRQ",
+        "psTTM",
+        "pcfNcfTTM",
+        "isST",
+    ]
+)
+
+NUMERIC_COLUMNS = [
+    "open",
+    "high",
+    "low",
+    "close",
+    "volume",
+    "amount",
+    "adjustflag",
+    "turn",
+    "tradestatus",
+    "pctChg",
+    "peTTM",
+    "pbMRQ",
+    "psTTM",
+    "pcfNcfTTM",
+    "isST",
+]
+
+
+@dataclass(slots=True)
+class DateRange:
+    start: str
+    end: str
+
+
+@dataclass(slots=True)
+class SplitPaths:
+    raw: Path
+    train: Path
+    test: Path
+
+
+def ensure_directories() -> None:
+    for directory in (RAW_DIR, TRAIN_DIR, TEST_DIR, MODEL_DIR, RUNS_DIR):
+        directory.mkdir(parents=True, exist_ok=True)
+
+
+def sanitize_symbol(symbol: str) -> str:
+    return symbol.replace(".", "_")
+
+
+def raw_path_for_symbol(symbol: str) -> Path:
+    return RAW_DIR / f"{sanitize_symbol(symbol)}.csv"
+
+
+def train_path_for_symbol(symbol: str) -> Path:
+    return TRAIN_DIR / f"{sanitize_symbol(symbol)}.csv"
+
+
+def test_path_for_symbol(symbol: str) -> Path:
+    return TEST_DIR / f"{sanitize_symbol(symbol)}.csv"
+
+
+def model_dir_for_symbol(symbol: str) -> Path:
+    return MODEL_DIR / sanitize_symbol(symbol)
+
+
+def load_dataset(path: Path) -> pd.DataFrame:
+    df = pd.read_csv(path)
+    if df.empty:
+        raise ValueError(f"Dataset is empty: {path}")
+    df["date"] = pd.to_datetime(df["date"])
+    for column in NUMERIC_COLUMNS:
+        if column in df.columns:
+            df[column] = pd.to_numeric(df[column], errors="coerce")
+    df = df.sort_values("date").dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    if df.empty:
+        raise ValueError(f"Dataset has no valid OHLC rows after cleaning: {path}")
+    return df
+
+
+def list_symbols_from_raw_dir() -> list[str]:
+    symbols: list[str] = []
+    for file_path in RAW_DIR.glob("*.csv"):
+        symbols.append(file_path.stem.replace("_", "."))
+    return sorted(symbols)
+
+
+@contextmanager
+def baostock_session():
+    login_result = bs.login()
+    if login_result.error_code != "0":
+        raise RuntimeError(f"Baostock login failed: {login_result.error_code} {login_result.error_msg}")
+    try:
+        yield
+    finally:
+        bs.logout()
+
+
+def query_all_symbols(as_of_date: str) -> list[str]:
+    with baostock_session():
+        result = bs.query_all_stock(as_of_date)
+        if result.error_code != "0":
+            raise RuntimeError(f"query_all_stock failed: {result.error_code} {result.error_msg}")
+        stock_df = result.get_data()
+    return stock_df["code"].dropna().tolist()
+
+
+def fetch_symbol_history(symbol: str, start_date: str, end_date: str, adjustflag: str = "2") -> pd.DataFrame:
+    result = bs.query_history_k_data_plus(
+        symbol,
+        BAOSTOCK_FIELDS,
+        start_date=start_date,
+        end_date=end_date,
+        frequency="d",
+        adjustflag=adjustflag,
+    )
+    if result.error_code != "0":
+        raise RuntimeError(f"query_history_k_data_plus failed for {symbol}: {result.error_code} {result.error_msg}")
+    df = result.get_data()
+    if df.empty:
+        raise ValueError(f"No data returned for {symbol} between {start_date} and {end_date}")
+    df["date"] = pd.to_datetime(df["date"])
+    for column in NUMERIC_COLUMNS:
+        if column in df.columns:
+            df[column] = pd.to_numeric(df[column], errors="coerce")
+    df = df.sort_values("date").dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    if df.empty:
+        raise ValueError(f"No valid rows returned for {symbol} between {start_date} and {end_date}")
+    return df
+
+
+def fetch_and_save_symbols(
+    symbols: Iterable[str],
+    fetch_range: DateRange,
+    adjustflag: str = "2",
+) -> list[Path]:
+    ensure_directories()
+    output_paths: list[Path] = []
+    symbol_list = list(symbols)
+    if not symbol_list:
+        raise ValueError("No symbols provided for fetching.")
+
+    with baostock_session():
+        for symbol in symbol_list:
+            df = fetch_symbol_history(symbol, fetch_range.start, fetch_range.end, adjustflag=adjustflag)
+            output_path = raw_path_for_symbol(symbol)
+            df.to_csv(output_path, index=False)
+            output_paths.append(output_path)
+    return output_paths
+
+
+def split_symbol_dataset(
+    symbol: str,
+    train_range: DateRange,
+    test_range: DateRange,
+    source_path: Path | None = None,
+) -> SplitPaths:
+    ensure_directories()
+    raw_path = source_path or raw_path_for_symbol(symbol)
+    df = load_dataset(raw_path)
+
+    train_mask = (df["date"] >= pd.Timestamp(train_range.start)) & (df["date"] <= pd.Timestamp(train_range.end))
+    test_mask = (df["date"] >= pd.Timestamp(test_range.start)) & (df["date"] <= pd.Timestamp(test_range.end))
+
+    train_df = df.loc[train_mask].reset_index(drop=True)
+    test_df = df.loc[test_mask].reset_index(drop=True)
+
+    if train_df.empty:
+        raise ValueError(f"No training data for {symbol} in range {train_range.start} to {train_range.end}")
+    if test_df.empty:
+        raise ValueError(f"No test data for {symbol} in range {test_range.start} to {test_range.end}")
+
+    train_path = train_path_for_symbol(symbol)
+    test_path = test_path_for_symbol(symbol)
+    train_df.to_csv(train_path, index=False)
+    test_df.to_csv(test_path, index=False)
+
+    return SplitPaths(raw=raw_path, train=train_path, test=test_path)

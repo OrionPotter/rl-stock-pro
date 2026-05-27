@@ -1,0 +1,9 @@
+baostock>=0.8.9
+gymnasium>=1.1.1
+numpy>=2.2.6
+pandas>=2.2.3
+stable-baselines3>=2.6.0
+torch>=2.7.0
+
+
+
