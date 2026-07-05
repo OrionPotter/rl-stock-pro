@@ -77,14 +77,17 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
         window_size: int = 10,
         initial_cash: float = 10000.0,
         trading_fee: float = 0.001,
+        data_prepared: bool = False,
     ) -> None:
         super().__init__()
 
-        self.df = prepare_market_dataframe(df)
+        self.df = df.reset_index(drop=True) if data_prepared else prepare_market_dataframe(df)
         self.window_size = window_size
         self.initial_cash = initial_cash
         self.trading_fee = trading_fee
         self.features = self.df[FEATURE_COLUMNS].astype(np.float32).to_numpy()
+        self.close_prices = self.df["close"].astype(np.float32).to_numpy()
+        self.dates = self.df["date"].to_numpy()
 
         if len(self.df) <= self.window_size:
             raise ValueError(f"Dataset needs more than {self.window_size} rows, got {len(self.df)}")
@@ -104,7 +107,7 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
     def _get_observation(self) -> np.ndarray:
         start_index = self.current_step - self.window_size + 1
         window = self.features[start_index : self.current_step + 1]
-        current_price = float(self.df.iloc[self.current_step]["close"])
+        current_price = float(self.close_prices[self.current_step])
         account_state = np.array(
             [
                 self.cash / self.initial_cash,
@@ -125,8 +128,7 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
 
     def step(self, action: int) -> tuple[np.ndarray, float, bool, bool, dict]:
         trade_action = TradeAction(int(action))
-        current_row = self.df.iloc[self.current_step]
-        current_price = float(current_row["close"])
+        current_price = float(self.close_prices[self.current_step])
         previous_equity = self._net_worth(current_price)
 
         if trade_action == TradeAction.BUY and self.cash > 0.0:
@@ -146,13 +148,13 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
         terminated = self.current_step >= len(self.df) - 1
         truncated = False
 
-        next_price = float(self.df.iloc[self.current_step]["close"])
+        next_price = float(self.close_prices[self.current_step])
         current_equity = self._net_worth(next_price)
         reward = (current_equity - previous_equity) / self.initial_cash
 
         observation = self._get_observation()
         info = {
-            "date": str(self.df.iloc[self.current_step]["date"].date()),
+            "date": str(pd.Timestamp(self.dates[self.current_step]).date()),
             "price": next_price,
             "action": trade_action.name.lower(),
             "cash": self.cash,

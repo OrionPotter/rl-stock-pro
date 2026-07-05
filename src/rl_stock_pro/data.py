@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
+from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
@@ -72,6 +73,29 @@ class SplitPaths:
     test: Path
 
 
+def _normalize_dataset(df: pd.DataFrame, path_hint: Path | str) -> pd.DataFrame:
+    if df.empty:
+        raise ValueError(f"Dataset is empty: {path_hint}")
+
+    normalized = df.copy()
+    normalized["date"] = pd.to_datetime(normalized["date"])
+    for column in NUMERIC_COLUMNS:
+        if column in normalized.columns:
+            normalized[column] = pd.to_numeric(normalized[column], errors="coerce")
+
+    normalized = normalized.sort_values("date").dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    if normalized.empty:
+        raise ValueError(f"Dataset has no valid OHLC rows after cleaning: {path_hint}")
+    return normalized
+
+
+def validate_date_range(date_range: DateRange, label: str) -> None:
+    start = pd.Timestamp(date_range.start)
+    end = pd.Timestamp(date_range.end)
+    if start > end:
+        raise ValueError(f"{label} start date must be earlier than or equal to end date: {date_range.start} > {date_range.end}")
+
+
 def ensure_directories() -> None:
     for directory in (RAW_DIR, TRAIN_DIR, TEST_DIR, MODEL_DIR, RUNS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
@@ -98,17 +122,16 @@ def model_dir_for_symbol(symbol: str) -> Path:
 
 
 def load_dataset(path: Path) -> pd.DataFrame:
-    df = pd.read_csv(path)
-    if df.empty:
-        raise ValueError(f"Dataset is empty: {path}")
-    df["date"] = pd.to_datetime(df["date"])
-    for column in NUMERIC_COLUMNS:
-        if column in df.columns:
-            df[column] = pd.to_numeric(df[column], errors="coerce")
-    df = df.sort_values("date").dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
-    if df.empty:
-        raise ValueError(f"Dataset has no valid OHLC rows after cleaning: {path}")
-    return df
+    resolved_path = Path(path).resolve()
+    stat = resolved_path.stat()
+    return _load_dataset_cached(str(resolved_path), stat.st_mtime_ns).copy()
+
+
+@lru_cache(maxsize=32)
+def _load_dataset_cached(path_str: str, mtime_ns: int) -> pd.DataFrame:
+    del mtime_ns
+    df = pd.read_csv(path_str)
+    return _normalize_dataset(df, path_str)
 
 
 def list_symbols_from_raw_dir() -> list[str]:
@@ -152,14 +175,7 @@ def fetch_symbol_history(symbol: str, start_date: str, end_date: str, adjustflag
     df = result.get_data()
     if df.empty:
         raise ValueError(f"No data returned for {symbol} between {start_date} and {end_date}")
-    df["date"] = pd.to_datetime(df["date"])
-    for column in NUMERIC_COLUMNS:
-        if column in df.columns:
-            df[column] = pd.to_numeric(df[column], errors="coerce")
-    df = df.sort_values("date").dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
-    if df.empty:
-        raise ValueError(f"No valid rows returned for {symbol} between {start_date} and {end_date}")
-    return df
+    return _normalize_dataset(df, f"{symbol} {start_date}..{end_date}")
 
 
 def fetch_and_save_symbols(
@@ -172,6 +188,7 @@ def fetch_and_save_symbols(
     symbol_list = list(symbols)
     if not symbol_list:
         raise ValueError("No symbols provided for fetching.")
+    validate_date_range(fetch_range, "Fetch range")
 
     with baostock_session():
         for symbol in symbol_list:
@@ -189,6 +206,8 @@ def split_symbol_dataset(
     source_path: Path | None = None,
 ) -> SplitPaths:
     ensure_directories()
+    validate_date_range(train_range, "Train range")
+    validate_date_range(test_range, "Test range")
     raw_path = source_path or raw_path_for_symbol(symbol)
     df = load_dataset(raw_path)
 

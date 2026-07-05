@@ -18,7 +18,17 @@ from rl_stock_pro.data import (
     test_path_for_symbol,
     train_path_for_symbol,
 )
-from rl_stock_pro.training import TrainConfig, load_training_summary, predict_next_action, train_parallel
+from rl_stock_pro.training import (
+    TrainConfig,
+    WalkForwardConfig,
+    backtest_model,
+    build_experiment_report,
+    format_experiment_report_markdown,
+    load_training_summary,
+    predict_next_action,
+    train_parallel,
+    walk_forward_train,
+)
 
 
 def parse_args() -> argparse.Namespace:
@@ -66,6 +76,36 @@ def parse_args() -> argparse.Namespace:
     predict_parser.add_argument("--dataset-path", type=Path, help="Dataset path. Defaults to test split, then raw data.")
     predict_parser.add_argument("--current-cash", type=float, default=10_000.0, help="Current cash balance.")
     predict_parser.add_argument("--current-shares", type=float, default=0.0, help="Current share holdings.")
+
+    backtest_parser = subparsers.add_parser("backtest", help="Backtest a trained model and compare it with buy-and-hold.")
+    backtest_parser.add_argument("--symbol", required=True, help="Stock symbol, for example sh.600036.")
+    backtest_parser.add_argument("--model-path", type=Path, help="Model path. Defaults to artifacts/models/<symbol>/best_model.zip.")
+    backtest_parser.add_argument("--dataset-path", type=Path, help="Dataset path. Defaults to test split, then raw data.")
+    backtest_parser.add_argument("--trace-output-path", type=Path, help="Optional path to save backtest trace CSV.")
+
+    walk_forward_parser = subparsers.add_parser("walk-forward", help="Run rolling walk-forward training and evaluation.")
+    walk_forward_parser.add_argument("--symbol", required=True, help="Stock symbol, for example sh.600036.")
+    walk_forward_parser.add_argument("--dataset-path", type=Path, help="Dataset path. Defaults to raw data for the symbol.")
+    walk_forward_parser.add_argument("--train-size", type=int, required=True, help="Training window size in trading days.")
+    walk_forward_parser.add_argument("--test-size", type=int, required=True, help="Test window size in trading days.")
+    walk_forward_parser.add_argument("--step-size", type=int, help="Rolling step size in trading days. Defaults to test size.")
+    walk_forward_parser.add_argument("--timesteps", type=int, default=30_000, help="Total PPO timesteps per run.")
+    walk_forward_parser.add_argument("--parallel-runs", type=int, default=5, help="Parallel training workers.")
+    walk_forward_parser.add_argument("--window-size", type=int, default=10, help="Observation window size.")
+    walk_forward_parser.add_argument("--initial-cash", type=float, default=10_000.0, help="Initial cash balance.")
+    walk_forward_parser.add_argument("--trading-fee", type=float, default=0.001, help="Trading fee ratio.")
+    walk_forward_parser.add_argument("--learning-rate", type=float, default=3e-4, help="PPO learning rate.")
+    walk_forward_parser.add_argument("--n-steps", type=int, default=512, help="PPO n_steps.")
+    walk_forward_parser.add_argument("--batch-size", type=int, default=256, help="PPO batch size.")
+    walk_forward_parser.add_argument("--gamma", type=float, default=0.99, help="Reward discount factor.")
+    walk_forward_parser.add_argument("--seed", type=int, default=42, help="Base random seed.")
+    walk_forward_parser.add_argument("--device", default="cpu", help="Torch device, for example cpu or cuda.")
+
+    report_parser = subparsers.add_parser("report", help="Build a unified experiment report from saved artifacts.")
+    report_parser.add_argument("--symbol", required=True, help="Stock symbol, for example sh.600036.")
+    report_parser.add_argument("--backtest-path", type=Path, help="Optional backtest summary JSON path.")
+    report_parser.add_argument("--walk-forward-path", type=Path, help="Optional walk-forward summary JSON path.")
+    report_parser.add_argument("--format", choices=["json", "markdown"], default="json", help="Report output format.")
 
     return parser.parse_args()
 
@@ -149,11 +189,10 @@ def run_train(args: argparse.Namespace) -> None:
 
 
 def run_predict(args: argparse.Namespace) -> None:
+    summary = load_training_summary(args.symbol)
     if args.model_path:
         model_path = args.model_path
-        summary = load_training_summary(args.symbol)
     else:
-        summary = load_training_summary(args.symbol)
         model_path = model_dir_for_symbol(args.symbol) / "best_model.zip"
 
     if args.dataset_path:
@@ -176,6 +215,71 @@ def run_predict(args: argparse.Namespace) -> None:
     print(json.dumps(prediction, ensure_ascii=False, indent=2))
 
 
+def run_backtest(args: argparse.Namespace) -> None:
+    summary = load_training_summary(args.symbol)
+    config = summary["config"]
+    model_path = args.model_path or model_dir_for_symbol(args.symbol) / "best_model.zip"
+
+    if args.dataset_path:
+        dataset_path = args.dataset_path
+    else:
+        preferred_test_path = test_path_for_symbol(args.symbol)
+        dataset_path = preferred_test_path if preferred_test_path.exists() else raw_path_for_symbol(args.symbol)
+
+    result = backtest_model(
+        symbol=args.symbol,
+        model_path=model_path,
+        dataset_path=dataset_path,
+        window_size=int(config["window_size"]),
+        initial_cash=float(config["initial_cash"]),
+        trading_fee=float(config["trading_fee"]),
+        trace_output_path=args.trace_output_path,
+    )
+    backtest_dir = model_dir_for_symbol(args.symbol).parents[1] / "backtests" / args.symbol.replace(".", "_")
+    backtest_dir.mkdir(parents=True, exist_ok=True)
+    latest_backtest_path = backtest_dir / "latest_backtest.json"
+    latest_backtest_path.write_text(json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8")
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def run_walk_forward(args: argparse.Namespace) -> None:
+    dataset_path = args.dataset_path or raw_path_for_symbol(args.symbol)
+    load_dataset(Path(dataset_path))
+
+    config = WalkForwardConfig(
+        symbol=args.symbol,
+        dataset_path=str(dataset_path),
+        train_size=args.train_size,
+        test_size=args.test_size,
+        step_size=args.step_size or args.test_size,
+        total_timesteps=args.timesteps,
+        parallel_runs=args.parallel_runs,
+        window_size=args.window_size,
+        initial_cash=args.initial_cash,
+        trading_fee=args.trading_fee,
+        learning_rate=args.learning_rate,
+        n_steps=args.n_steps,
+        batch_size=args.batch_size,
+        gamma=args.gamma,
+        seed=args.seed,
+        device=args.device,
+    )
+    result = walk_forward_train(config)
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+
+
+def run_report(args: argparse.Namespace) -> None:
+    report = build_experiment_report(
+        symbol=args.symbol,
+        backtest_path=args.backtest_path,
+        walk_forward_path=args.walk_forward_path,
+    )
+    if args.format == "markdown":
+        print(format_experiment_report_markdown(report))
+        return
+    print(json.dumps(report, ensure_ascii=False, indent=2))
+
+
 def main() -> None:
     ensure_directories()
     args = parse_args()
@@ -185,6 +289,9 @@ def main() -> None:
         "split": run_split,
         "train": run_train,
         "predict": run_predict,
+        "backtest": run_backtest,
+        "walk-forward": run_walk_forward,
+        "report": run_report,
     }
 
     try:

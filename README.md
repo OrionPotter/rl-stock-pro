@@ -103,7 +103,7 @@ uv run rl-stock split \
 
 ```bash
 uv run rl-stock train \
-  --symbol sh.600036 \
+  --symbol sh.601919 \
   --timesteps 30000 \
   --parallel-runs 5 \
   --window-size 10 \
