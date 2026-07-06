@@ -14,6 +14,7 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 DATA_DIR = PROJECT_ROOT / "data"
 RAW_DIR = DATA_DIR / "raw"
 TRAIN_DIR = DATA_DIR / "splits" / "train"
+VALIDATION_DIR = DATA_DIR / "splits" / "validation"
 TEST_DIR = DATA_DIR / "splits" / "test"
 ARTIFACTS_DIR = PROJECT_ROOT / "artifacts"
 MODEL_DIR = ARTIFACTS_DIR / "models"
@@ -70,6 +71,7 @@ class DateRange:
 class SplitPaths:
     raw: Path
     train: Path
+    validation: Path
     test: Path
 
 
@@ -97,7 +99,7 @@ def validate_date_range(date_range: DateRange, label: str) -> None:
 
 
 def ensure_directories() -> None:
-    for directory in (RAW_DIR, TRAIN_DIR, TEST_DIR, MODEL_DIR, RUNS_DIR):
+    for directory in (RAW_DIR, TRAIN_DIR, VALIDATION_DIR, TEST_DIR, MODEL_DIR, RUNS_DIR):
         directory.mkdir(parents=True, exist_ok=True)
 
 
@@ -115,6 +117,10 @@ def train_path_for_symbol(symbol: str) -> Path:
 
 def test_path_for_symbol(symbol: str) -> Path:
     return TEST_DIR / f"{sanitize_symbol(symbol)}.csv"
+
+
+def validation_path_for_symbol(symbol: str) -> Path:
+    return VALIDATION_DIR / f"{sanitize_symbol(symbol)}.csv"
 
 
 def model_dir_for_symbol(symbol: str) -> Path:
@@ -202,29 +208,45 @@ def fetch_and_save_symbols(
 def split_symbol_dataset(
     symbol: str,
     train_range: DateRange,
+    validation_range: DateRange,
     test_range: DateRange,
     source_path: Path | None = None,
 ) -> SplitPaths:
     ensure_directories()
     validate_date_range(train_range, "Train range")
+    validate_date_range(validation_range, "Validation range")
     validate_date_range(test_range, "Test range")
+    if pd.Timestamp(train_range.end) >= pd.Timestamp(validation_range.start):
+        raise ValueError("Train range must end before validation range starts.")
+    if pd.Timestamp(validation_range.end) >= pd.Timestamp(test_range.start):
+        raise ValueError("Validation range must end before test range starts.")
     raw_path = source_path or raw_path_for_symbol(symbol)
     df = load_dataset(raw_path)
 
     train_mask = (df["date"] >= pd.Timestamp(train_range.start)) & (df["date"] <= pd.Timestamp(train_range.end))
+    validation_mask = (df["date"] >= pd.Timestamp(validation_range.start)) & (
+        df["date"] <= pd.Timestamp(validation_range.end)
+    )
     test_mask = (df["date"] >= pd.Timestamp(test_range.start)) & (df["date"] <= pd.Timestamp(test_range.end))
 
     train_df = df.loc[train_mask].reset_index(drop=True)
+    validation_df = df.loc[validation_mask].reset_index(drop=True)
     test_df = df.loc[test_mask].reset_index(drop=True)
 
     if train_df.empty:
         raise ValueError(f"No training data for {symbol} in range {train_range.start} to {train_range.end}")
+    if validation_df.empty:
+        raise ValueError(
+            f"No validation data for {symbol} in range {validation_range.start} to {validation_range.end}"
+        )
     if test_df.empty:
         raise ValueError(f"No test data for {symbol} in range {test_range.start} to {test_range.end}")
 
     train_path = train_path_for_symbol(symbol)
+    validation_path = validation_path_for_symbol(symbol)
     test_path = test_path_for_symbol(symbol)
     train_df.to_csv(train_path, index=False)
+    validation_df.to_csv(validation_path, index=False)
     test_df.to_csv(test_path, index=False)
 
-    return SplitPaths(raw=raw_path, train=train_path, test=test_path)
+    return SplitPaths(raw=raw_path, train=train_path, validation=validation_path, test=test_path)

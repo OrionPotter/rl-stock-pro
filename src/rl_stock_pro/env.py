@@ -77,6 +77,12 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
         window_size: int = 10,
         initial_cash: float = 10000.0,
         trading_fee: float = 0.001,
+        position_step: float = 0.25,
+        min_trade_shares: int = 100,
+        slippage: float = 0.0005,
+        stamp_duty: float = 0.001,
+        buy_limit_pct: float = 0.098,
+        sell_limit_pct: float = -0.098,
         data_prepared: bool = False,
     ) -> None:
         super().__init__()
@@ -85,12 +91,26 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
         self.window_size = window_size
         self.initial_cash = initial_cash
         self.trading_fee = trading_fee
+        self.position_step = position_step
+        self.min_trade_shares = min_trade_shares
+        self.slippage = slippage
+        self.stamp_duty = stamp_duty
+        self.buy_limit_pct = buy_limit_pct
+        self.sell_limit_pct = sell_limit_pct
         self.features = self.df[FEATURE_COLUMNS].astype(np.float32).to_numpy()
         self.close_prices = self.df["close"].astype(np.float32).to_numpy()
         self.dates = self.df["date"].to_numpy()
+        self.raw_pct_chg = self.df["pctChg"].astype(np.float32).to_numpy() / 100.0
+        self.trade_statuses = self.df["tradestatus"].astype(np.float32).to_numpy()
 
         if len(self.df) <= self.window_size:
             raise ValueError(f"Dataset needs more than {self.window_size} rows, got {len(self.df)}")
+        if not 0 < self.position_step <= 1:
+            raise ValueError("position_step must be in (0, 1].")
+        if self.min_trade_shares < 1:
+            raise ValueError("min_trade_shares must be at least 1.")
+        if self.slippage < 0 or self.stamp_duty < 0:
+            raise ValueError("slippage and stamp_duty must be non-negative.")
 
         feature_size = len(FEATURE_COLUMNS) * self.window_size + 3
         self.action_space = spaces.Discrete(len(TradeAction))
@@ -104,6 +124,10 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
     def _net_worth(self, price: float) -> float:
         return float(self.cash + self.shares * price)
 
+    def _position_value_ratio(self, price: float) -> float:
+        net_worth = max(self._net_worth(price), 1e-8)
+        return float((self.shares * price) / net_worth)
+
     def _get_observation(self) -> np.ndarray:
         start_index = self.current_step - self.window_size + 1
         window = self.features[start_index : self.current_step + 1]
@@ -111,12 +135,16 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
         account_state = np.array(
             [
                 self.cash / self.initial_cash,
-                (self.shares * current_price) / self.initial_cash,
+                self._position_value_ratio(current_price),
                 float(self.last_action) / 2.0,
             ],
             dtype=np.float32,
         )
         return np.concatenate([window.flatten(), account_state]).astype(np.float32)
+
+    def _round_down_shares(self, share_count: float) -> int:
+        lots = int(share_count // self.min_trade_shares)
+        return lots * self.min_trade_shares
 
     def reset(self, *, seed: int | None = None, options: dict | None = None) -> tuple[np.ndarray, dict]:
         super().reset(seed=seed)
@@ -130,18 +158,57 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
         trade_action = TradeAction(int(action))
         current_price = float(self.close_prices[self.current_step])
         previous_equity = self._net_worth(current_price)
+        pct_chg = float(self.raw_pct_chg[self.current_step])
+        trade_status = float(self.trade_statuses[self.current_step])
+        can_trade = trade_status >= 0.5
+        execution_status = "hold"
+        fee_paid = 0.0
+        executed_shares = 0
 
         if trade_action == TradeAction.BUY and self.cash > 0.0:
-            gross_cash = self.cash
-            fee = gross_cash * self.trading_fee
-            shares_bought = max((gross_cash - fee) / current_price, 0.0)
-            self.cash = 0.0
-            self.shares += shares_bought
+            if not can_trade:
+                execution_status = "blocked_suspended"
+            elif pct_chg >= self.buy_limit_pct:
+                execution_status = "blocked_limit_up"
+            else:
+                execution_price = current_price * (1.0 + self.slippage)
+                budget = self.cash * self.position_step
+                affordable_shares = budget / (execution_price * (1.0 + self.trading_fee))
+                executed_shares = self._round_down_shares(affordable_shares)
+                if executed_shares <= 0:
+                    execution_status = "blocked_min_lot"
+                else:
+                    trade_value = executed_shares * execution_price
+                    fee_paid = trade_value * self.trading_fee
+                    total_cost = trade_value + fee_paid
+                    if total_cost > self.cash:
+                        executed_shares = self._round_down_shares((self.cash / (execution_price * (1.0 + self.trading_fee))))
+                        trade_value = executed_shares * execution_price
+                        fee_paid = trade_value * self.trading_fee
+                        total_cost = trade_value + fee_paid
+                    if executed_shares <= 0:
+                        execution_status = "blocked_cash"
+                    else:
+                        self.cash -= total_cost
+                        self.shares += executed_shares
+                        execution_status = "filled_buy"
         elif trade_action == TradeAction.SELL and self.shares > 0.0:
-            gross_value = self.shares * current_price
-            fee = gross_value * self.trading_fee
-            self.cash += gross_value - fee
-            self.shares = 0.0
+            if not can_trade:
+                execution_status = "blocked_suspended"
+            elif pct_chg <= self.sell_limit_pct:
+                execution_status = "blocked_limit_down"
+            else:
+                execution_price = current_price * (1.0 - self.slippage)
+                target_shares = self._round_down_shares(self.shares * self.position_step)
+                executed_shares = min(target_shares, self._round_down_shares(self.shares))
+                if executed_shares <= 0:
+                    execution_status = "blocked_min_lot"
+                else:
+                    trade_value = executed_shares * execution_price
+                    fee_paid = trade_value * (self.trading_fee + self.stamp_duty)
+                    self.cash += trade_value - fee_paid
+                    self.shares -= executed_shares
+                    execution_status = "filled_sell"
 
         self.last_action = trade_action
         self.current_step += 1
@@ -160,6 +227,10 @@ class StockTradingEnv(gym.Env[np.ndarray, int]):
             "cash": self.cash,
             "shares": self.shares,
             "equity": current_equity,
+            "position_pct": self._position_value_ratio(next_price),
+            "execution_status": execution_status,
+            "executed_shares": executed_shares,
+            "fee_paid": fee_paid,
         }
         return observation, float(reward), terminated, truncated, info
 
